@@ -1,0 +1,437 @@
+/**
+ * Multi-Provider LLM Registry
+ *
+ * Central registry for all LLM providers with unified access methods.
+ * Provides factory functions for creating and managing provider instances.
+ *
+ * @module providers
+ */
+
+import { anthropicProvider } from './anthropic';
+import {
+  LLMProvider,
+  ProviderId,
+  ProviderRegistry,
+  LLMModel,
+  RequestConfig,
+  LLMResponse,
+  LLMError,
+  LLMErrorCode,
+  detectProviderFromKey,
+  DEFAULT_MODELS,
+} from './types';
+
+// Re-export all types and utilities
+export * from './types';
+export { anthropicProvider } from './anthropic';
+
+// =============================================================================
+// Provider Registry
+// =============================================================================
+
+/**
+ * Registry of all available LLM providers
+ */
+export const providers: ProviderRegistry = {
+  anthropic: anthropicProvider,
+};
+
+/**
+ * Array of all provider IDs for iteration
+ */
+export const providerIds: ProviderId[] = ['anthropic'];
+
+/**
+ * Provider metadata for UI display
+ */
+export const providerMeta: Record<ProviderId, { name: string; icon: string; description: string }> = {
+  anthropic: {
+    name: 'Anthropic (Claude)',
+    icon: '🟣',
+    description: 'Claude models with strong reasoning and design analysis capabilities',
+  },
+};
+
+// =============================================================================
+// Provider Access Functions
+// =============================================================================
+
+/**
+ * Get a provider by its ID
+ *
+ * @param providerId - The provider identifier
+ * @returns The provider instance
+ * @throws LLMError if provider not found
+ */
+export function getProvider(providerId: ProviderId): LLMProvider {
+  const provider = providers[providerId];
+  if (!provider) {
+    throw new LLMError(
+      `Unknown provider: ${providerId}`,
+      LLMErrorCode.INVALID_REQUEST,
+      400
+    );
+  }
+  return provider;
+}
+
+/**
+ * Get a provider by detecting it from an API key
+ *
+ * @param apiKey - The API key to detect provider from
+ * @returns The provider instance or undefined if not detected
+ */
+export function getProviderFromKey(apiKey: string): LLMProvider | undefined {
+  const providerId = detectProviderFromKey(apiKey);
+  if (providerId) {
+    return providers[providerId];
+  }
+  return undefined;
+}
+
+/**
+ * Get all models from all providers
+ *
+ * @returns Array of all models with provider context
+ */
+export function getAllProviderModels(): Array<{ provider: LLMProvider; model: LLMModel }> {
+  const result: Array<{ provider: LLMProvider; model: LLMModel }> = [];
+
+  for (const providerId of providerIds) {
+    const provider = providers[providerId];
+    for (const model of provider.models) {
+      result.push({ provider, model });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * List the providers that currently have an API key in storage.
+ *
+ * The UI keeps its own `apiKeySaved` flag, which it resets whenever the provider
+ * dropdown changes. Without a way to ask what is actually stored, switching away
+ * from a configured provider and back left the UI believing it was unconfigured —
+ * keys live plugin-side and are never echoed back, so it had nothing to re-check
+ * against.
+ *
+ * @returns Provider IDs with a non-empty stored key
+ */
+export async function listProvidersWithKeys(): Promise<ProviderId[]> {
+  const configured: ProviderId[] = [];
+  for (const providerId of providerIds) {
+    try {
+      const key = (await figma.clientStorage.getAsync(
+        STORAGE_KEYS.apiKey(providerId)
+      )) as string | null;
+      if (key && key.trim()) {
+        configured.push(providerId);
+      }
+    } catch {
+      // A single unreadable entry shouldn't hide the rest.
+    }
+  }
+  return configured;
+}
+
+/**
+ * Find a model by ID across all providers
+ *
+ * @param modelId - The model identifier to find
+ * @returns The model and its provider, or undefined if not found
+ */
+export function findModel(modelId: string): { provider: LLMProvider; model: LLMModel } | undefined {
+  for (const providerId of providerIds) {
+    const provider = providers[providerId];
+    const model = provider.models.find(m => m.id === modelId);
+    if (model) {
+      return { provider, model };
+    }
+  }
+  return undefined;
+}
+
+// =============================================================================
+// Unified API Call Function
+// =============================================================================
+
+/**
+ * Make an API call to any provider with unified interface
+ *
+ * @param providerId - The provider to use
+ * @param apiKey - The API key for authentication
+ * @param config - Request configuration
+ * @returns The LLM response
+ * @throws LLMError on API failures
+ */
+export async function callProvider(
+  providerId: ProviderId,
+  apiKey: string,
+  config: RequestConfig
+): Promise<LLMResponse> {
+  const provider = getProvider(providerId);
+
+  const validation = provider.validateApiKey(apiKey);
+  if (!validation.isValid) {
+    throw new LLMError(
+      validation.error || 'Invalid API key format',
+      LLMErrorCode.INVALID_API_KEY,
+      401
+    );
+  }
+
+  const requestBody = provider.formatRequest(config);
+  const headers = provider.getHeaders(apiKey);
+  const endpoint = provider.endpoint;
+
+  try {
+    console.log(`Making ${provider.name} API call to ${endpoint}...`);
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!response.ok) {
+      let errorData: unknown;
+      try {
+        errorData = await response.json();
+      } catch {
+        errorData = await response.text();
+      }
+
+      throw provider.handleError(response.status, errorData);
+    }
+
+    const data = await response.json();
+    console.log(`${provider.name} API response status: ${response.status}`);
+    console.log(`${provider.name} API response keys:`, Object.keys(data));
+    return provider.parseResponse(data);
+
+  } catch (error) {
+    // Re-throw LLMErrors directly
+    if (error instanceof LLMError) {
+      throw error;
+    }
+
+    // Log the raw throw for the dev console — the flattened message below can lose
+    // detail when a non-Error crosses the sandbox boundary.
+    console.error(`${provider.name} request to ${endpoint} failed:`, error);
+
+    // Figma's plugin sandbox throws when a request targets a domain that isn't in
+    // the manifest `allowedDomains`. The rejection crosses the realm boundary and
+    // often arrives as a non-Error value, so `error.message` alone loses it — pull
+    // the message out however it's shaped.
+    const rawMessage =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+          ? error
+          : (() => {
+              try {
+                return JSON.stringify(error);
+              } catch {
+                return String(error);
+              }
+            })();
+
+    let host = endpoint;
+    try {
+      host = new URL(endpoint).host;
+    } catch {
+      // endpoint isn't a valid URL — surface it verbatim below (likely the cause).
+    }
+
+    // A blocked-domain failure means the host isn't in the manifest's allowlist.
+    // Figma's message contains "whitelist"/"allowed"; a bad URL throws a TypeError.
+    const lower = rawMessage.toLowerCase();
+    if (
+      lower.includes('whitelist') ||
+      lower.includes('not allowed') ||
+      lower.includes('allowedDomains'.toLowerCase()) ||
+      lower.includes('non-whitelisted')
+    ) {
+      throw new LLMError(
+        `Figma blocked the request to "${host}". This domain isn't in the plugin's network allowlist. (${rawMessage})`,
+        LLMErrorCode.NETWORK_ERROR
+      );
+    }
+
+    // Network / connectivity failures.
+    if (
+      lower.includes('failed to fetch') ||
+      lower.includes('networkerror') ||
+      lower.includes('network request')
+    ) {
+      throw new LLMError(
+        `Network error connecting to ${provider.name} at "${host}". ` +
+          `Check your internet connection and that the endpoint URL is correct and reachable. (${rawMessage})`,
+        LLMErrorCode.NETWORK_ERROR
+      );
+    }
+
+    // Everything else — surface the real message and where it was going, instead
+    // of a bare "Unknown error".
+    throw new LLMError(
+      `Unexpected error calling ${provider.name} at "${host}": ${rawMessage || 'no error detail was provided by the runtime'}`,
+      LLMErrorCode.UNKNOWN_ERROR
+    );
+  }
+}
+
+// =============================================================================
+// Storage Keys
+// =============================================================================
+
+/**
+ * Storage key constants for Figma clientStorage
+ */
+export const STORAGE_KEYS = {
+  /** Selected provider ID */
+  SELECTED_PROVIDER: 'selected-provider',
+
+  /** Selected model ID */
+  SELECTED_MODEL: 'selected-model',
+
+  /** API key storage (per provider) */
+  apiKey: (providerId: ProviderId) => `${providerId}-api-key`,
+
+
+  /** Legacy Claude key (for migration) */
+  LEGACY_CLAUDE_KEY: 'claude-api-key',
+  LEGACY_CLAUDE_MODEL: 'claude-model',
+};
+
+/**
+ * Default provider and model configuration
+ */
+export const DEFAULTS = {
+  provider: 'anthropic' as ProviderId,
+  model: DEFAULT_MODELS.anthropic,
+};
+
+// =============================================================================
+// Migration Utilities
+// =============================================================================
+
+/**
+ * Check if legacy Claude storage exists and needs migration
+ *
+ * @returns Migration status
+ */
+export async function checkLegacyMigration(): Promise<{
+  needsMigration: boolean;
+  legacyKey?: string;
+  legacyModel?: string;
+}> {
+  try {
+    const legacyKey = await figma.clientStorage.getAsync(STORAGE_KEYS.LEGACY_CLAUDE_KEY);
+    const legacyModel = await figma.clientStorage.getAsync(STORAGE_KEYS.LEGACY_CLAUDE_MODEL);
+
+    if (legacyKey) {
+      return {
+        needsMigration: true,
+        legacyKey: legacyKey as string,
+        legacyModel: legacyModel as string | undefined,
+      };
+    }
+
+    return { needsMigration: false };
+  } catch {
+    return { needsMigration: false };
+  }
+}
+
+/**
+ * Migrate legacy Claude storage to new multi-provider format
+ */
+export async function migrateLegacyStorage(): Promise<void> {
+  const migration = await checkLegacyMigration();
+
+  if (!migration.needsMigration) {
+    return;
+  }
+
+  console.log('Migrating legacy Claude storage to multi-provider format...');
+
+  // Save to new format
+  if (migration.legacyKey) {
+    await figma.clientStorage.setAsync(STORAGE_KEYS.apiKey('anthropic'), migration.legacyKey);
+  }
+
+  await figma.clientStorage.setAsync(STORAGE_KEYS.SELECTED_PROVIDER, 'anthropic');
+
+  if (migration.legacyModel) {
+    await figma.clientStorage.setAsync(STORAGE_KEYS.SELECTED_MODEL, migration.legacyModel);
+  }
+
+  // Clear legacy keys
+  await figma.clientStorage.deleteAsync(STORAGE_KEYS.LEGACY_CLAUDE_KEY);
+  await figma.clientStorage.deleteAsync(STORAGE_KEYS.LEGACY_CLAUDE_MODEL);
+
+  console.log('Migration complete');
+}
+
+/**
+ * Load saved provider configuration
+ *
+ * @returns Current configuration
+ */
+export async function loadProviderConfig(): Promise<{
+  providerId: ProviderId;
+  modelId: string;
+  apiKey: string | null;
+}> {
+  // Run migration first if needed
+  await migrateLegacyStorage();
+
+  // Only Anthropic remains; a provider saved by an older version falls back to it
+  const savedProvider = await figma.clientStorage.getAsync(STORAGE_KEYS.SELECTED_PROVIDER) as string | undefined;
+  const providerId: ProviderId = savedProvider && savedProvider in providers ? savedProvider as ProviderId : DEFAULTS.provider;
+  const savedModelId = await figma.clientStorage.getAsync(STORAGE_KEYS.SELECTED_MODEL) as string | undefined;
+  const apiKey = await figma.clientStorage.getAsync(STORAGE_KEYS.apiKey(providerId)) as string | null;
+
+  // A saved model may have been removed from the lineup in a plugin update
+  // (providers retire model IDs); fall back to the provider default so stored
+  // state never points at a model the UI no longer offers.
+  const isKnownModel = savedModelId
+    ? providers[providerId].models.some((m) => m.id === savedModelId)
+    : false;
+  const modelId = isKnownModel && savedModelId ? savedModelId : DEFAULT_MODELS[providerId];
+  if (savedModelId && !isKnownModel) {
+    await figma.clientStorage.setAsync(STORAGE_KEYS.SELECTED_MODEL, modelId);
+  }
+
+  return { providerId, modelId, apiKey };
+}
+
+/**
+ * Save provider configuration
+ *
+ * @param providerId - Provider to save
+ * @param modelId - Model to save
+ * @param apiKey - API key to save (optional)
+ */
+export async function saveProviderConfig(
+  providerId: ProviderId,
+  modelId: string,
+  apiKey?: string
+): Promise<void> {
+  await figma.clientStorage.setAsync(STORAGE_KEYS.SELECTED_PROVIDER, providerId);
+  await figma.clientStorage.setAsync(STORAGE_KEYS.SELECTED_MODEL, modelId);
+
+  if (apiKey !== undefined) {
+    await figma.clientStorage.setAsync(STORAGE_KEYS.apiKey(providerId), apiKey);
+  }
+}
+
+/**
+ * Clear API key for a specific provider
+ *
+ * @param providerId - Provider to clear key for
+ */
+export async function clearProviderKey(providerId: ProviderId): Promise<void> {
+  await figma.clientStorage.deleteAsync(STORAGE_KEYS.apiKey(providerId));
+}

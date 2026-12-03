@@ -1,0 +1,23 @@
+{
+  "name": "💎 RubyLint",
+  "id": "1521241390290871981",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui-enhanced.html",
+  "editorType": [
+    "figma"
+  ],
+  "permissions": [
+    "currentuser",
+    "teamlibrary"
+  ],
+  "documentAccess": "dynamic-page",
+  "enablePrivatePluginApi": true,
+  "networkAccess": {
+    "allowedDomains": [
+      "https://api.anthropic.com",
+      "https://design-systems-mcp.southleft-llc.workers.dev"
+    ],
+    "reasoning": "Requests go only to Anthropic (api.anthropic.com) using the user's own API key, plus the RubyLint design-systems knowledge service used by the chat. The Fira Sans font is embedded in the plugin, so nothing is loaded from other domains."
+  }
+}
